@@ -298,6 +298,28 @@ function routeFindingsBack(splitOriginal, findings, blockingFailures) {
   return { ...splitOriginal, frontendTasks: feAnnotated, backendTasks: beAnnotated }
 }
 
+async function mergeWorktrees(splitForRun, contract) {
+  const slug = branchSlug(splitForRun)
+  const merge = await agent(
+    `You are a merge worker. The repo is at ${repoRoot}. Two branches need to be merged into the current branch in this order: ` +
+    `1) builder/${slug}-be (if it exists)  2) builder/${slug}-fe (if it exists). ` +
+    `For each: 'git merge --no-ff <branch>'. If a conflict occurs in any file whose path appears in the contract's database_schema or shared_types, ` +
+    `resolve by taking the version that matches the contract: ${JSON.stringify(contract)}. ` +
+    `If a conflict cannot be resolved from the contract, ABORT the merge ('git merge --abort'), do not commit, and return paused=true with the conflict details. ` +
+    `Return JSON: { merged_branches: [string], paused: boolean, conflicts: [{file, reason}] }.`,
+    { schema: {
+        type: 'object',
+        required: ['merged_branches', 'paused', 'conflicts'],
+        properties: {
+          merged_branches: { type: 'array', items: { type: 'string' } },
+          paused:          { type: 'boolean' },
+          conflicts:       { type: 'array' },
+        }
+      }, phase: 'Finishing', label: 'merge' }
+  )
+  return merge || { merged_branches: [], paused: true, conflicts: [{ file: '<unknown>', reason: 'merge agent returned null' }] }
+}
+
 // First attempt
 const firstBuild = await runBuild(split, 1)
 const firstQuality = await runQualityAndAggregate(split, 1)
@@ -316,12 +338,30 @@ if (!cleanEnough) {
 }
 
 const stillFailing = finalQuality.findings.length > 0 || finalQuality.blockingFailures.length > 0
+
+if (stillFailing) {
+  return {
+    status: 'paused',
+    reason: 'quality gates still failing after one retry',
+    split,
+    retried,
+    findings: finalQuality.findings,
+    blockingFailures: finalQuality.blockingFailures,
+    informationalFailures: finalQuality.informationalFailures,
+    evidence: finalQuality.evidence,
+  }
+}
+
+phase('Finishing')
+const merge = await mergeWorktrees(split, split.contract)
+
 return {
-  status: stillFailing ? 'paused' : 'ready-to-merge',
+  status: merge.paused ? 'paused' : 'merged',
+  reason: merge.paused ? 'merge conflict that contract could not resolve' : undefined,
   split,
   retried,
+  merge,
   findings: finalQuality.findings,
-  blockingFailures: finalQuality.blockingFailures,
   informationalFailures: finalQuality.informationalFailures,
   evidence: finalQuality.evidence,
 }
