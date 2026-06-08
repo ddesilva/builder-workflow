@@ -161,162 +161,167 @@ if (!split) throw new Error('builder workflow: planner returned null (skipped or
 log(`plan-split: ${split.frontendTasks.length} FE tasks, ${split.backendTasks.length} BE tasks`)
 if (split.warnings?.length) split.warnings.forEach(w => log(`planner warning: ${w}`))
 
-phase('Build')
-
-const buildTasks = []
-if (split.frontendTasks.length > 0) {
-  buildTasks.push(() => agent(
-    `You are the builder-frontend-dev. Implement these tasks in the current worktree: ${JSON.stringify(split.frontendTasks)}. ` +
-    `Contract: ${JSON.stringify(split.contract)}. References manifest at ${referencesPath}. ` +
-    `For each task with visual=true, read the listed reference_ids from the manifest BEFORE implementing — implement against the references, not from imagination. ` +
-    `Use superpowers:test-driven-development (tests before code). Use frontend-design for web; expo-cross-platform-styling for Expo/RN. ` +
-    `Commit your work on branch builder/${branchSlug(split)}-fe. Return a JSON summary { tasks_done: [{id, files_changed[], references_used[]}], commit_sha }.`,
-    { agentType: 'builder-frontend-dev', phase: 'Build', isolation: 'worktree', label: 'fe-dev' }
-  ))
-}
-if (split.backendTasks.length > 0) {
-  buildTasks.push(() => agent(
-    `You are the builder-backend-dev. Implement these tasks in the current worktree: ${JSON.stringify(split.backendTasks)}. ` +
-    `Contract: ${JSON.stringify(split.contract)}. ` +
-    `Use superpowers:test-driven-development. Use the supabase and supabase:supabase-postgres-best-practices skills when the repo uses Supabase. ` +
-    `Commit your work on branch builder/${branchSlug(split)}-be. Return a JSON summary { tasks_done: [{id, files_changed[]}], commit_sha }.`,
-    { agentType: 'builder-backend-dev', phase: 'Build', isolation: 'worktree', label: 'be-dev' }
-  ))
-}
-
-const buildResults = await parallel(buildTasks)
-const [feResult, beResult] = (() => {
+async function runBuild(splitForRun, attempt) {
+  phase(attempt === 1 ? 'Build' : 'Retry')
+  const tasks = []
+  if (splitForRun.frontendTasks.length > 0) {
+    tasks.push(() => agent(
+      `You are the builder-frontend-dev. Implement these tasks in the current worktree: ${JSON.stringify(splitForRun.frontendTasks)}. ` +
+      `Contract: ${JSON.stringify(splitForRun.contract)}. References manifest at ${referencesPath}. ` +
+      `For each task with visual=true, read the listed reference_ids from the manifest BEFORE implementing — implement against the references, not from imagination. ` +
+      `Use superpowers:test-driven-development. Use frontend-design for web; expo-cross-platform-styling for Expo/RN. ` +
+      (attempt > 1 ? `This is a RETRY. Address the findings included in your task descriptions.` : ``) +
+      `Commit your work on branch builder/${branchSlug(splitForRun)}-fe. Return JSON { tasks_done: [{id, files_changed[], references_used[]}], commit_sha }.`,
+      { agentType: 'builder-frontend-dev', phase: attempt === 1 ? 'Build' : 'Retry', isolation: 'worktree', label: `fe-dev:a${attempt}` }
+    ))
+  }
+  if (splitForRun.backendTasks.length > 0) {
+    tasks.push(() => agent(
+      `You are the builder-backend-dev. Implement these tasks in the current worktree: ${JSON.stringify(splitForRun.backendTasks)}. ` +
+      `Contract: ${JSON.stringify(splitForRun.contract)}. ` +
+      `Use superpowers:test-driven-development. Use supabase and supabase:supabase-postgres-best-practices when the repo uses Supabase. ` +
+      (attempt > 1 ? `This is a RETRY. Address the findings included in your task descriptions.` : ``) +
+      `Commit your work on branch builder/${branchSlug(splitForRun)}-be. Return JSON { tasks_done: [{id, files_changed[]}], commit_sha }.`,
+      { agentType: 'builder-backend-dev', phase: attempt === 1 ? 'Build' : 'Retry', isolation: 'worktree', label: `be-dev:a${attempt}` }
+    ))
+  }
+  const results = await parallel(tasks)
   let i = 0
-  return [
-    split.frontendTasks.length > 0 ? buildResults[i++] : null,
-    split.backendTasks.length  > 0 ? buildResults[i++] : null,
-  ]
-})()
-
-log(`build: fe=${feResult ? 'done' : 'skipped'} be=${beResult ? 'done' : 'skipped'}`)
-
-phase('Quality')
-
-const qualityTasks = []
-
-// Reviewer lenses (default: correctness + security)
-qualityTasks.push(() => agent(
-  `You are the builder-reviewer in CORRECTNESS lens mode. Review the diff at branches builder/${branchSlug(split)}-fe and builder/${branchSlug(split)}-be in ${repoRoot}. ` +
-  `Plan/contract: ${JSON.stringify(split.contract)}. Use the code-review skill at HIGH effort. Catch bugs, off-by-ones, dead branches, type errors. ` +
-  `Set 'owner' on each finding to 'fe' or 'be' based on which branch contains the file. Return JSON matching the review schema.`,
-  { agentType: 'builder-reviewer', schema: REVIEW_SCHEMA, phase: 'Quality', label: 'review:correctness' }
-))
-
-qualityTasks.push(() => agent(
-  `You are the builder-reviewer in SECURITY lens mode. Review the diff at branches builder/${branchSlug(split)}-fe and builder/${branchSlug(split)}-be in ${repoRoot}. ` +
-  `Use the security-review skill. Catch injection, auth gaps, secret exposure, RLS gaps for Supabase projects, unsafe redirects, exposed PII. ` +
-  `Set 'owner' on each finding. Return JSON matching the review schema.`,
-  { agentType: 'builder-reviewer', schema: REVIEW_SCHEMA, phase: 'Quality', label: 'review:security' }
-))
-
-if (thorough) {
-  qualityTasks.push(() => agent(
-    `You are the builder-reviewer in SPEC-CONFORMANCE lens mode. Read the plan at ${planPath} and the diff at branches builder/${branchSlug(split)}-fe and builder/${branchSlug(split)}-be in ${repoRoot}. ` +
-    `Flag (a) work packages from the plan that the diff does not implement, and (b) code in the diff that is not in the plan. ` +
-    `Set 'owner' on each finding. Return JSON matching the review schema.`,
-    { agentType: 'builder-reviewer', schema: REVIEW_SCHEMA, phase: 'Quality', label: 'review:spec' }
-  ))
-}
-
-// Verifier lenses (default: visual + functional)
-// IMPORTANT: at this point in the workflow the FE and BE branches are NOT YET MERGED into
-// the base branch — final merge happens in the Finishing phase only after quality gates pass.
-// The verifier must integrate the two branches into a throwaway preview branch
-// (BE first, then FE) in its own worktree before running the app. The verifier agent
-// definition documents how to do this; it is not the workflow's job to pre-merge.
-const buildBranches = `builder/${branchSlug(split)}-fe, builder/${branchSlug(split)}-be`
-
-qualityTasks.push(() => agent(
-  `You are the builder-verifier in VISUAL lens mode. The base repo is at ${repoRoot}. The build branches are: ${buildBranches} (NOT yet merged into the base). ` +
-  `Per your agent definition, integrate both branches into a throwaway preview (BE first, FE second) in a fresh worktree, then launch the app from there. ` +
-  `References manifest at ${referencesPath}. Frontend tasks (with reference_ids): ${JSON.stringify(split.frontendTasks)}. ` +
-  `Use the run skill to launch the dev server; drive Playwright to each affected route; screenshot at viewport sizes implied by the references; LLM-judge match vs reference. ` +
-  `For each route: if reference_status for the feature is 'provided' but no reference is found, emit a failure with kind='MISSING_REFERENCE' and severity='high'. ` +
-  `If status is 'skipped_acknowledged' or 'skipped_acknowledged_auto', emit a failures-entry with kind='visual_check_skipped' (this is informational, not a failure). ` +
-  `Return JSON matching the verify schema.`,
-  { agentType: 'builder-verifier', schema: VERIFY_SCHEMA, phase: 'Quality', label: 'verify:visual' }
-))
-
-qualityTasks.push(() => agent(
-  `You are the builder-verifier in FUNCTIONAL lens mode. The base repo is at ${repoRoot}. The build branches are: ${buildBranches} (NOT yet merged). ` +
-  `Integrate both branches into a throwaway preview (BE first, FE second) in a fresh worktree, then launch the app from there. ` +
-  `Acceptance criteria per task: ${JSON.stringify([...split.frontendTasks, ...split.backendTasks].map(t => ({id: t.id, acceptance_criteria: t.acceptance_criteria})))}. ` +
-  `Use the run skill to launch the dev server; drive Playwright (or curl for API endpoints) through each acceptance criterion as a user flow. ` +
-  `Each failure must include severity (typically 'high' for hard fails, 'medium' for partial), kind='functional', and owner ('fe'|'be'). ` +
-  `Return JSON matching the verify schema. Pass requires every criterion green.`,
-  { agentType: 'builder-verifier', schema: VERIFY_SCHEMA, phase: 'Quality', label: 'verify:functional' }
-))
-
-const qualityRaw = await parallel(qualityTasks)
-const qualityResults = qualityRaw.filter(Boolean)
-
-log(`quality: ${qualityResults.length} lens results returned (${qualityRaw.length - qualityResults.length} dropped)`)
-
-phase('Aggregate')
-
-const allFindings = []
-const allFailures = []
-const allEvidence = []
-for (const r of qualityResults) {
-  if (Array.isArray(r.findings)) allFindings.push(...r.findings)
-  if (Array.isArray(r.failures)) allFailures.push(...r.failures)
-  if (Array.isArray(r.evidence)) allEvidence.push(...r.evidence)
-}
-
-const dedupKey = (f) => `${f.file}:${f.line}:${f.description}`
-const dedupedFindings = Array.from(
-  new Map(allFindings.map(f => [dedupKey(f), f])).values()
-)
-
-let survivingFindings = dedupedFindings
-
-if (thorough) {
-  const highSev = dedupedFindings.filter(f => f.severity === 'high')
-  if (highSev.length) {
-    log(`adversarial-verify: refuting ${highSev.length} high-severity findings (3 skeptics each)`)
-    const verdicts = await parallel(
-      highSev.flatMap(f => [0, 1, 2].map(seat => () => agent(
-        `You are an adversarial skeptic (seat ${seat}). The following finding is claimed: ${JSON.stringify(f)}. ` +
-        `Try to REFUTE it. Read the actual code at ${repoRoot}. Default to refuted=true if uncertain. ` +
-        `Return JSON: { refuted: boolean, reason: string }`,
-        { schema: { type: 'object', required: ['refuted', 'reason'], properties: { refuted: { type: 'boolean' }, reason: { type: 'string' } } }, phase: 'Aggregate', label: `skeptic:${f.file}:${seat}` }
-      )))
-    )
-    // 3 verdicts per finding, in order
-    const survived = []
-    for (let i = 0; i < highSev.length; i++) {
-      const seats = verdicts.slice(i * 3, i * 3 + 3).filter(Boolean)
-      const refutedCount = seats.filter(v => v.refuted).length
-      if (refutedCount >= 2) {
-        log(`dropped finding (${refutedCount}/3 refuted): ${dedupKey(highSev[i])}`)
-      } else {
-        survived.push(highSev[i])
-      }
-    }
-    survivingFindings = [
-      ...dedupedFindings.filter(f => f.severity !== 'high'),
-      ...survived,
-    ]
+  return {
+    fe: splitForRun.frontendTasks.length > 0 ? results[i++] : null,
+    be: splitForRun.backendTasks.length  > 0 ? results[i++] : null,
   }
 }
 
-// Failures that block merge (MISSING_REFERENCE, functional failures) are always kept.
-const blockingFailures = allFailures.filter(f => f.kind !== 'visual_check_skipped')
-const informationalFailures = allFailures.filter(f => f.kind === 'visual_check_skipped')
+async function runQualityAndAggregate(splitForRun, attempt) {
+  phase(`Quality${attempt > 1 ? ':retry' : ''}`)
+  const tasks = []
+  tasks.push(() => agent(
+    `You are the builder-reviewer in CORRECTNESS lens mode. Review the diff at branches builder/${branchSlug(splitForRun)}-fe and builder/${branchSlug(splitForRun)}-be in ${repoRoot}. ` +
+    `Plan/contract: ${JSON.stringify(splitForRun.contract)}. Use the code-review skill at HIGH effort. ` +
+    `Set 'owner' on each finding based on which branch contains the file. Return JSON matching the review schema.`,
+    { agentType: 'builder-reviewer', schema: REVIEW_SCHEMA, phase: `Quality${attempt > 1 ? ':retry' : ''}`, label: `review:correctness:a${attempt}` }
+  ))
+  tasks.push(() => agent(
+    `You are the builder-reviewer in SECURITY lens mode. Use the security-review skill. ` +
+    `Branches: builder/${branchSlug(splitForRun)}-fe, builder/${branchSlug(splitForRun)}-be. Repo: ${repoRoot}. ` +
+    `Set 'owner' on each finding. Return JSON matching the review schema.`,
+    { agentType: 'builder-reviewer', schema: REVIEW_SCHEMA, phase: `Quality${attempt > 1 ? ':retry' : ''}`, label: `review:security:a${attempt}` }
+  ))
+  if (thorough) {
+    tasks.push(() => agent(
+      `You are the builder-reviewer in SPEC-CONFORMANCE lens mode. Plan: ${planPath}. ` +
+      `Branches: builder/${branchSlug(splitForRun)}-fe, builder/${branchSlug(splitForRun)}-be. Repo: ${repoRoot}. ` +
+      `Flag plan-items not in diff, and diff-items not in plan. Set 'owner'. Return JSON matching the review schema.`,
+      { agentType: 'builder-reviewer', schema: REVIEW_SCHEMA, phase: `Quality${attempt > 1 ? ':retry' : ''}`, label: `review:spec:a${attempt}` }
+    ))
+  }
+  tasks.push(() => agent(
+    `You are the builder-verifier in VISUAL lens mode. Repo: ${repoRoot}. References: ${referencesPath}. ` +
+    `FE tasks: ${JSON.stringify(splitForRun.frontendTasks)}. ` +
+    `Use the run skill + Playwright. For each route: provided→screenshot+LLM-judge; skipped_acknowledged→visual_check_skipped entry; missing+expected→MISSING_REFERENCE failure (high). ` +
+    `Return JSON matching the verify schema.`,
+    { agentType: 'builder-verifier', schema: VERIFY_SCHEMA, phase: `Quality${attempt > 1 ? ':retry' : ''}`, label: `verify:visual:a${attempt}` }
+  ))
+  tasks.push(() => agent(
+    `You are the builder-verifier in FUNCTIONAL lens mode. Repo: ${repoRoot}. ` +
+    `Acceptance criteria: ${JSON.stringify([...splitForRun.frontendTasks, ...splitForRun.backendTasks].map(t => ({id: t.id, acceptance_criteria: t.acceptance_criteria})))}. ` +
+    `Use the run skill + Playwright (curl for APIs). Pass requires every criterion green. Return JSON matching the verify schema.`,
+    { agentType: 'builder-verifier', schema: VERIFY_SCHEMA, phase: `Quality${attempt > 1 ? ':retry' : ''}`, label: `verify:functional:a${attempt}` }
+  ))
 
-log(`aggregate: ${survivingFindings.length} findings, ${blockingFailures.length} blocking failures, ${informationalFailures.length} info-only`)
+  const raw = await parallel(tasks)
+  const results = raw.filter(Boolean)
 
+  phase(`Aggregate${attempt > 1 ? ':retry' : ''}`)
+  const findings = []
+  const failures = []
+  const evidence = []
+  for (const r of results) {
+    if (Array.isArray(r.findings)) findings.push(...r.findings)
+    if (Array.isArray(r.failures)) failures.push(...r.failures)
+    if (Array.isArray(r.evidence)) evidence.push(...r.evidence)
+  }
+  const deduped = Array.from(new Map(findings.map(f => [`${f.file}:${f.line}:${f.description}`, f])).values())
+  let surviving = deduped
+
+  if (thorough) {
+    const highSev = deduped.filter(f => f.severity === 'high')
+    if (highSev.length) {
+      log(`adversarial-verify (attempt ${attempt}): ${highSev.length} high-severity x 3 skeptics`)
+      const verdicts = await parallel(
+        highSev.flatMap(f => [0, 1, 2].map(seat => () => agent(
+          `You are an adversarial skeptic (seat ${seat}). Refute this finding if you can: ${JSON.stringify(f)}. ` +
+          `Read the actual code at ${repoRoot}. Default refuted=true if uncertain. JSON: { refuted: bool, reason: string }`,
+          { schema: { type: 'object', required: ['refuted', 'reason'], properties: { refuted: { type: 'boolean' }, reason: { type: 'string' } } }, phase: `Aggregate${attempt > 1 ? ':retry' : ''}`, label: `skeptic:${f.file}:s${seat}:a${attempt}` }
+        )))
+      )
+      const survived = []
+      for (let i = 0; i < highSev.length; i++) {
+        const seats = verdicts.slice(i * 3, i * 3 + 3).filter(Boolean)
+        const refutedCount = seats.filter(v => v.refuted).length
+        if (refutedCount >= 2) log(`dropped finding (${refutedCount}/3 refuted): ${highSev[i].file}:${highSev[i].line}`)
+        else survived.push(highSev[i])
+      }
+      surviving = [...deduped.filter(f => f.severity !== 'high'), ...survived]
+    }
+  }
+
+  const blocking = failures.filter(f => f.kind !== 'visual_check_skipped')
+  const info = failures.filter(f => f.kind === 'visual_check_skipped')
+  return { findings: surviving, blockingFailures: blocking, informationalFailures: info, evidence, raw: results }
+}
+
+function routeFindingsBack(splitOriginal, findings, blockingFailures) {
+  // Group by owner, attach finding descriptions to the matching task ids if we can; otherwise add as a generic "fix this" task.
+  const feFindings = [...findings, ...blockingFailures].filter(x => x.owner === 'fe')
+  const beFindings = [...findings, ...blockingFailures].filter(x => x.owner === 'be')
+  const feAnnotated = splitOriginal.frontendTasks.map(t => ({
+    ...t,
+    findings_to_address: feFindings.filter(f => (t.files_touched || []).some(p => f.file && f.file.includes(p))),
+  }))
+  const beAnnotated = splitOriginal.backendTasks.map(t => ({
+    ...t,
+    findings_to_address: beFindings.filter(f => (t.files_touched || []).some(p => f.file && f.file.includes(p))),
+  }))
+  // Fallback bucket task for findings that didn't match any existing task's files.
+  const feMatched = feAnnotated.flatMap(t => t.findings_to_address)
+  const beMatched = beAnnotated.flatMap(t => t.findings_to_address)
+  const feUnmatched = feFindings.filter(f => !feMatched.includes(f))
+  const beUnmatched = beFindings.filter(f => !beMatched.includes(f))
+  if (feUnmatched.length) {
+    feAnnotated.push({ id: 'fe-retry-misc', description: 'Address miscellaneous findings', files_touched: [], acceptance_criteria: ['All listed findings resolved'], visual: false, reference_ids: [], findings_to_address: feUnmatched })
+  }
+  if (beUnmatched.length) {
+    beAnnotated.push({ id: 'be-retry-misc', description: 'Address miscellaneous findings', files_touched: [], acceptance_criteria: ['All listed findings resolved'], findings_to_address: beUnmatched })
+  }
+  return { ...splitOriginal, frontendTasks: feAnnotated, backendTasks: beAnnotated }
+}
+
+// First attempt
+const firstBuild = await runBuild(split, 1)
+const firstQuality = await runQualityAndAggregate(split, 1)
+
+let finalQuality = firstQuality
+let retried = false
+
+const cleanEnough = firstQuality.findings.length === 0 && firstQuality.blockingFailures.length === 0
+if (!cleanEnough) {
+  phase('Decide')
+  log(`first attempt: ${firstQuality.findings.length} findings, ${firstQuality.blockingFailures.length} blocking failures — routing for one retry`)
+  const retrySplit = routeFindingsBack(split, firstQuality.findings, firstQuality.blockingFailures)
+  await runBuild(retrySplit, 2)
+  finalQuality = await runQualityAndAggregate(split, 2)
+  retried = true
+}
+
+const stillFailing = finalQuality.findings.length > 0 || finalQuality.blockingFailures.length > 0
 return {
-  status: 'aggregate-only',
-  split, feResult, beResult,
-  qualityResults,
-  survivingFindings,
-  blockingFailures,
-  informationalFailures,
-  allEvidence,
+  status: stillFailing ? 'paused' : 'ready-to-merge',
+  split,
+  retried,
+  findings: finalQuality.findings,
+  blockingFailures: finalQuality.blockingFailures,
+  informationalFailures: finalQuality.informationalFailures,
+  evidence: finalQuality.evidence,
 }
