@@ -55,9 +55,11 @@ All six agent files prefixed `builder-` so they're discoverable and don't collid
 - **Reference check gate (active, not passive):** after the spec is drafted, the orchestrator inspects it for visual work (any frontend task that touches a route or component the user will see). For each visual feature, it checks the manifest for at least one reference applying to that feature.
   - If a reference is missing for visual work, the orchestrator **explicitly asks the user**: "I have visual work for `<feature>` but no design reference for it — Figma link, screenshot, or a sketch? It's fine to skip, but the visual verification lens won't have anything to check against."
   - User can supply, skip with acknowledgement, or say "use what's there for everything" (record as a wildcard reference).
-  - The user's choice per-feature is written into the manifest as `reference_status: 'provided' | 'skipped_acknowledged' | 'wildcard'`. The verifier reads this and behaves accordingly — silent skip is not a valid state.
+  - The user's choice per-feature is written into the manifest as `reference_status: 'provided' | 'skipped_acknowledged' | 'skipped_acknowledged_auto' | 'wildcard'`. `skipped_acknowledged_auto` is recorded only under `--unattended` so the report distinguishes "user explicitly skipped" from "no user available to ask". The verifier reads this and behaves accordingly — silent skip is not a valid state.
+- **Pre-workflow confirmation (active step):** after the spec, plan, references, and acceptance criteria are in place — and before the Workflow is invoked — the orchestrator produces a concise "what I think you asked me to build" summary and asks the user to confirm. The summary contains: one-line goal, mode (greenfield/feature), 3–7 bullets of scope, FE/BE split outline, acceptance criteria count, reference status per visual feature, and any open questions the orchestrator has. The user can confirm, redirect ("change X"), or cancel. **No workflow invocation without an explicit confirm.** This is the last human checkpoint before tokens fan out.
 - **Flags accepted:**
   - `--thorough` — enables the spec-conformance reviewer lens and adversarial verify on high-severity findings.
+  - `--unattended` — runs the full pipeline without any prompts. Pre-workflow confirmation is auto-confirmed (the summary is still produced and logged). Missing references default to `skipped_acknowledged_auto` (a distinct state — see below) with a logged note. Missing acceptance criteria default to "functional lens skipped" with a log entry. The orchestrator still pauses on unavoidable failures (merge conflicts the contract can't resolve; findings that survive the one retry) — `--unattended` skips *optional* prompts, never substantive failure surfacing.
 
 ### `builder-planner` (one-shot, structured output)
 
@@ -162,13 +164,14 @@ All six agent files prefixed `builder-` so they're discoverable and don't collid
 ### Orchestrator phase (with user)
 
 1. Detect mode (`git rev-parse` → feature vs. greenfield).
-2. If greenfield: ask once for stack ("Next.js? Expo? something else?") and remember for the run. Then `git init` + initial commit.
-3. Invoke `superpowers:brainstorming` — multi-turn dialog producing a spec doc with explicit acceptance criteria.
+2. If greenfield: ask once for stack ("Next.js? Expo? something else?") and remember for the run. Then `git init` + initial commit. **Under `--unattended`:** infer stack from any hint in the prose; if none, default to Next.js for web-shaped requests, Expo for mobile-shaped, and log the choice.
+3. Invoke `superpowers:brainstorming` — multi-turn dialog producing a spec doc with explicit acceptance criteria. **Under `--unattended`:** brainstorming runs in its single-pass mode — produce a spec from the initial prose without follow-up questions; missing details get sensible defaults with logged "assumed: X" notes.
 4. Capture any references the user provided during brainstorming into `.claude/builder/references/<feature-slug>/`.
 5. Invoke `superpowers:writing-plans` — produces the plan doc.
-6. **Acceptance criteria check (soft):** if no acceptance criteria in spec → warn user, offer to add some, otherwise proceed (functional lens will be skipped).
-7. **Reference check (active gate):** scan spec/plan for visual work. For each visual feature with no captured reference, prompt the user explicitly to provide one or acknowledge skipping. Persist each per-feature decision into the manifest as `reference_status`. Orchestrator does **not** silently proceed past visual work that has no documented stance from the user.
-8. Invoke Workflow with `{ planPath, specPath, mode, repoRoot, referencesPath, thorough: bool }`.
+6. **Acceptance criteria check (soft):** if no acceptance criteria in spec → warn user, offer to add some, otherwise proceed (functional lens will be skipped). **Under `--unattended`:** auto-proceed with functional lens skipped + logged.
+7. **Reference check (active gate):** scan spec/plan for visual work. For each visual feature with no captured reference, prompt the user explicitly to provide one or acknowledge skipping. Persist each per-feature decision into the manifest as `reference_status`. Orchestrator does **not** silently proceed past visual work that has no documented stance from the user. **Under `--unattended`:** record missing-reference features as `reference_status: "skipped_acknowledged_auto"` and log the list of features so the report makes the auto-skip visible.
+8. **Pre-workflow confirmation:** produce the "understanding summary" (goal, mode, scope bullets, FE/BE split outline, acceptance criteria count, reference status per visual feature, open questions). Ask the user to confirm, redirect, or cancel. **Under `--unattended`:** the summary is produced and logged; auto-confirmed without prompting. On `cancel`: stop. On `redirect`: go back to step 3 (brainstorming) and re-do downstream steps with the new direction.
+9. Invoke Workflow with `{ planPath, specPath, mode, repoRoot, referencesPath, thorough: bool, unattended: bool }`.
 
 ### Workflow phase (deterministic)
 

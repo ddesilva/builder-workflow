@@ -60,10 +60,11 @@ const PLAN_SPLIT_SCHEMA = {
 const {
   planPath,
   specPath,
-  mode,            // 'greenfield' | 'feature'
+  mode,             // 'greenfield' | 'feature'
   repoRoot,
-  referencesPath,  // path to .claude/builder/references/ (may be empty dir)
+  referencesPath,   // path to .claude/builder/references/ (may be empty dir)
   thorough = false,
+  unattended = false,  // orchestrator-driven; workflow only logs it for traceability
 } = args || {}
 
 const REQUIRED = { planPath, specPath, mode, repoRoot, referencesPath }
@@ -75,7 +76,7 @@ if (mode !== 'greenfield' && mode !== 'feature') {
   throw new Error(`builder workflow: mode must be 'greenfield' or 'feature', got: ${mode}`)
 }
 
-log(`builder workflow starting: mode=${mode} thorough=${thorough}`)
+log(`builder workflow starting: mode=${mode} thorough=${thorough} unattended=${unattended}`)
 log(`repoRoot=${repoRoot}`)
 log(`planPath=${planPath}`)
 log(`referencesPath=${referencesPath}`)
