@@ -57,6 +57,64 @@ const PLAN_SPLIT_SCHEMA = {
   },
 }
 
+const REVIEW_SCHEMA = {
+  type: 'object',
+  required: ['findings'],
+  properties: {
+    findings: {
+      type: 'array',
+      items: {
+        type: 'object',
+        required: ['severity', 'file', 'line', 'description', 'suggested_fix', 'owner'],
+        properties: {
+          severity:      { enum: ['high', 'medium', 'low'] },
+          file:          { type: 'string' },
+          line:          { type: 'integer' },
+          description:   { type: 'string' },
+          suggested_fix: { type: 'string' },
+          owner:         { enum: ['fe', 'be'] },
+        },
+      },
+    },
+    contract_violations: { type: 'array' },
+  },
+}
+
+const VERIFY_SCHEMA = {
+  type: 'object',
+  required: ['passed', 'evidence', 'failures'],
+  properties: {
+    passed:  { type: 'boolean' },
+    evidence: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          route:           { type: 'string' },
+          screenshot_path: { type: 'string' },
+          reference_path:  { type: 'string' },
+          verdict:         { type: 'string' },
+          notes:           { type: 'string' },
+        },
+      },
+    },
+    failures: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          route:      { type: 'string' },
+          criterion:  { type: 'string' },
+          expected:   { type: 'string' },
+          actual:     { type: 'string' },
+          owner:      { enum: ['fe', 'be'] },
+          kind:       { type: 'string' },  // e.g. 'MISSING_REFERENCE', 'visual_check_skipped'
+        },
+      },
+    },
+  },
+}
+
 function branchSlug(split) {
   // Derive a stable slug from the first frontend or backend task id.
   const id = split.frontendTasks[0]?.id || split.backendTasks[0]?.id || 'feature'
@@ -136,4 +194,56 @@ const [feResult, beResult] = (() => {
 
 log(`build: fe=${feResult ? 'done' : 'skipped'} be=${beResult ? 'done' : 'skipped'}`)
 
-return { status: 'build-only', split, feResult, beResult }
+phase('Quality')
+
+const qualityTasks = []
+
+// Reviewer lenses (default: correctness + security)
+qualityTasks.push(() => agent(
+  `You are the builder-reviewer in CORRECTNESS lens mode. Review the diff at branches builder/${branchSlug(split)}-fe and builder/${branchSlug(split)}-be in ${repoRoot}. ` +
+  `Plan/contract: ${JSON.stringify(split.contract)}. Use the code-review skill at HIGH effort. Catch bugs, off-by-ones, dead branches, type errors. ` +
+  `Set 'owner' on each finding to 'fe' or 'be' based on which branch contains the file. Return JSON matching the review schema.`,
+  { agentType: 'builder-reviewer', schema: REVIEW_SCHEMA, phase: 'Quality', label: 'review:correctness' }
+))
+
+qualityTasks.push(() => agent(
+  `You are the builder-reviewer in SECURITY lens mode. Review the diff at branches builder/${branchSlug(split)}-fe and builder/${branchSlug(split)}-be in ${repoRoot}. ` +
+  `Use the security-review skill. Catch injection, auth gaps, secret exposure, RLS gaps for Supabase projects, unsafe redirects, exposed PII. ` +
+  `Set 'owner' on each finding. Return JSON matching the review schema.`,
+  { agentType: 'builder-reviewer', schema: REVIEW_SCHEMA, phase: 'Quality', label: 'review:security' }
+))
+
+if (thorough) {
+  qualityTasks.push(() => agent(
+    `You are the builder-reviewer in SPEC-CONFORMANCE lens mode. Read the plan at ${planPath} and the diff at branches builder/${branchSlug(split)}-fe and builder/${branchSlug(split)}-be in ${repoRoot}. ` +
+    `Flag (a) work packages from the plan that the diff does not implement, and (b) code in the diff that is not in the plan. ` +
+    `Set 'owner' on each finding. Return JSON matching the review schema.`,
+    { agentType: 'builder-reviewer', schema: REVIEW_SCHEMA, phase: 'Quality', label: 'review:spec' }
+  ))
+}
+
+// Verifier lenses (default: visual + functional)
+qualityTasks.push(() => agent(
+  `You are the builder-verifier in VISUAL lens mode. The merged repo is at ${repoRoot} on the post-merge branch. References manifest at ${referencesPath}. ` +
+  `Frontend tasks (with reference_ids): ${JSON.stringify(split.frontendTasks)}. ` +
+  `Use the run skill to launch the dev server; drive Playwright to each affected route; screenshot at viewport sizes implied by the references; LLM-judge match vs reference. ` +
+  `For each route: if reference_status for the feature is 'provided' but no reference is found, emit a failure with kind='MISSING_REFERENCE' (severity high). ` +
+  `If status is 'skipped_acknowledged', emit a failures-entry with kind='visual_check_skipped' (not passed=false). ` +
+  `Return JSON matching the verify schema.`,
+  { agentType: 'builder-verifier', schema: VERIFY_SCHEMA, phase: 'Quality', label: 'verify:visual' }
+))
+
+qualityTasks.push(() => agent(
+  `You are the builder-verifier in FUNCTIONAL lens mode. The merged repo is at ${repoRoot} on the post-merge branch. ` +
+  `Acceptance criteria per task: ${JSON.stringify([...split.frontendTasks, ...split.backendTasks].map(t => ({id: t.id, acceptance_criteria: t.acceptance_criteria})))}. ` +
+  `Use the run skill to launch the dev server; drive Playwright (or curl for API endpoints) through each acceptance criterion as a user flow. ` +
+  `Return JSON matching the verify schema. Pass requires every criterion green.`,
+  { agentType: 'builder-verifier', schema: VERIFY_SCHEMA, phase: 'Quality', label: 'verify:functional' }
+))
+
+const qualityRaw = await parallel(qualityTasks)
+const qualityResults = qualityRaw.filter(Boolean)
+
+log(`quality: ${qualityResults.length} lens results returned (${qualityRaw.length - qualityResults.length} dropped)`)
+
+return { status: 'quality-only', split, feResult, beResult, qualityResults }
