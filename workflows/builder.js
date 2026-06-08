@@ -321,7 +321,7 @@ async function mergeWorktrees(splitForRun, contract) {
 }
 
 // First attempt
-const firstBuild = await runBuild(split, 1)
+await runBuild(split, 1)
 const firstQuality = await runQualityAndAggregate(split, 1)
 
 let finalQuality = firstQuality
