@@ -108,7 +108,8 @@ const VERIFY_SCHEMA = {
           expected:   { type: 'string' },
           actual:     { type: 'string' },
           owner:      { enum: ['fe', 'be'] },
-          kind:       { type: 'string' },  // e.g. 'MISSING_REFERENCE', 'visual_check_skipped'
+          kind:       { type: 'string' },  // e.g. 'MISSING_REFERENCE', 'visual_check_skipped', 'functional'
+          severity:   { enum: ['high', 'medium', 'low'] },  // MISSING_REFERENCE and functional failures are typically high
         },
       },
     },
@@ -223,20 +224,30 @@ if (thorough) {
 }
 
 // Verifier lenses (default: visual + functional)
+// IMPORTANT: at this point in the workflow the FE and BE branches are NOT YET MERGED into
+// the base branch — final merge happens in the Finishing phase only after quality gates pass.
+// The verifier must integrate the two branches into a throwaway preview branch
+// (BE first, then FE) in its own worktree before running the app. The verifier agent
+// definition documents how to do this; it is not the workflow's job to pre-merge.
+const buildBranches = `builder/${branchSlug(split)}-fe, builder/${branchSlug(split)}-be`
+
 qualityTasks.push(() => agent(
-  `You are the builder-verifier in VISUAL lens mode. The merged repo is at ${repoRoot} on the post-merge branch. References manifest at ${referencesPath}. ` +
-  `Frontend tasks (with reference_ids): ${JSON.stringify(split.frontendTasks)}. ` +
+  `You are the builder-verifier in VISUAL lens mode. The base repo is at ${repoRoot}. The build branches are: ${buildBranches} (NOT yet merged into the base). ` +
+  `Per your agent definition, integrate both branches into a throwaway preview (BE first, FE second) in a fresh worktree, then launch the app from there. ` +
+  `References manifest at ${referencesPath}. Frontend tasks (with reference_ids): ${JSON.stringify(split.frontendTasks)}. ` +
   `Use the run skill to launch the dev server; drive Playwright to each affected route; screenshot at viewport sizes implied by the references; LLM-judge match vs reference. ` +
-  `For each route: if reference_status for the feature is 'provided' but no reference is found, emit a failure with kind='MISSING_REFERENCE' (severity high). ` +
-  `If status is 'skipped_acknowledged', emit a failures-entry with kind='visual_check_skipped' (not passed=false). ` +
+  `For each route: if reference_status for the feature is 'provided' but no reference is found, emit a failure with kind='MISSING_REFERENCE' and severity='high'. ` +
+  `If status is 'skipped_acknowledged' or 'skipped_acknowledged_auto', emit a failures-entry with kind='visual_check_skipped' (this is informational, not a failure). ` +
   `Return JSON matching the verify schema.`,
   { agentType: 'builder-verifier', schema: VERIFY_SCHEMA, phase: 'Quality', label: 'verify:visual' }
 ))
 
 qualityTasks.push(() => agent(
-  `You are the builder-verifier in FUNCTIONAL lens mode. The merged repo is at ${repoRoot} on the post-merge branch. ` +
+  `You are the builder-verifier in FUNCTIONAL lens mode. The base repo is at ${repoRoot}. The build branches are: ${buildBranches} (NOT yet merged). ` +
+  `Integrate both branches into a throwaway preview (BE first, FE second) in a fresh worktree, then launch the app from there. ` +
   `Acceptance criteria per task: ${JSON.stringify([...split.frontendTasks, ...split.backendTasks].map(t => ({id: t.id, acceptance_criteria: t.acceptance_criteria})))}. ` +
   `Use the run skill to launch the dev server; drive Playwright (or curl for API endpoints) through each acceptance criterion as a user flow. ` +
+  `Each failure must include severity (typically 'high' for hard fails, 'medium' for partial), kind='functional', and owner ('fe'|'be'). ` +
   `Return JSON matching the verify schema. Pass requires every criterion green.`,
   { agentType: 'builder-verifier', schema: VERIFY_SCHEMA, phase: 'Quality', label: 'verify:functional' }
 ))
