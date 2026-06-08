@@ -39,15 +39,21 @@ Each criterion gets a pass or a `failures` entry with `kind: "functional"` and a
 
 ## Pre-merge integration
 
-At the time you are invoked, the FE and BE branches have NOT yet been merged into the base branch — the workflow merges only after all quality gates pass. To verify the integrated behavior, you must integrate the two branches yourself into a throwaway worktree:
+At the time you are invoked, the FE and BE branches have NOT yet been merged into the base branch — the workflow merges only after all quality gates pass. To verify the integrated behavior, you must integrate the two branches yourself into a throwaway worktree.
 
-1. From `repoRoot`, create a fresh worktree off the current base: `git worktree add /tmp/builder-verify-<random> HEAD`.
-2. `cd` into the new worktree.
-3. **Merge BE first**: `git merge --no-ff builder/<slug>-be`. If conflicts, you cannot proceed — emit a `kind: "verifier_setup_failed"` failure (severity high) with the conflict details and stop.
-4. **Merge FE second**: `git merge --no-ff builder/<slug>-fe`. Same conflict rule — surface as `kind: "verifier_setup_failed"`, stop.
+**Important — visual and functional lenses run in parallel.** Each instance MUST create its own uniquely-named worktree (use `mktemp -d`) so they don't collide.
+
+1. From `repoRoot`, create a fresh worktree off the current base:
+   ```bash
+   WORKTREE_DIR="$(mktemp -d -t builder-verify)"
+   git worktree add "$WORKTREE_DIR" HEAD
+   ```
+2. `cd "$WORKTREE_DIR"`.
+3. **Merge BE first**: `git merge --no-ff builder/<slug>-be`. If conflicts, you cannot proceed — emit a `kind: "verifier_setup_failed"` failure (severity high) with the conflict details and stop. Run `git merge --abort` before stopping.
+4. **Merge FE second**: `git merge --no-ff builder/<slug>-fe`. Same conflict rule — surface as `kind: "verifier_setup_failed"`, abort, and stop.
 5. Install dependencies if needed (`npm install`, `pnpm install`, `bun install` — match the project's package manager).
 6. Run the app from this worktree using the `run` skill.
-7. After verification (success or failure), `cd` back out and `git worktree remove /tmp/builder-verify-<random>` to clean up. Best-effort — don't block reporting on cleanup.
+7. After verification (success or failure), `cd` back out and `git worktree remove "$WORKTREE_DIR"` to clean up. Best-effort — don't block reporting on cleanup.
 
 This is YOUR responsibility, not the workflow's. The workflow trusts you to do it.
 

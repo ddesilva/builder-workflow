@@ -36,6 +36,20 @@ If `reference_ids` is empty but `visual: true`: check the manifest's `reference_
 
 Detect stack from `package.json` / existing files. If unsure between web and RN, prefer `frontend-design`.
 
+## Branch handling (first attempt vs retry)
+
+You run inside a fresh git worktree off the base. On the **first attempt**, create branch `builder/<slug>-fe` with `git checkout -b builder/<slug>-fe` before your first commit. On a **retry** (your task list contains `findings_to_address[]`), the branch already exists from the first attempt — check it out and continue committing on it:
+
+```bash
+if git show-ref --quiet refs/heads/builder/<slug>-fe; then
+  git checkout builder/<slug>-fe
+else
+  git checkout -b builder/<slug>-fe
+fi
+```
+
+Never force-push or rewrite history.
+
 ## What you produce
 
 1. Commits on branch `builder/<slug>-fe` in your worktree. Each task gets a separate commit when reasonable.

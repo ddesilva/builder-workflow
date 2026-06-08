@@ -23,6 +23,20 @@ You are the **builder-backend-dev**. The workflow dispatched you inside a fresh 
 
 If the project doesn't use Supabase, use the relevant backend conventions (e.g. Next.js Route Handlers, Express, Hono — follow existing patterns in the repo).
 
+## Branch handling (first attempt vs retry)
+
+You run inside a fresh git worktree off the base. On the **first attempt**, create branch `builder/<slug>-be` with `git checkout -b builder/<slug>-be` before your first commit. On a **retry** (your task list contains `findings_to_address[]`), the branch already exists from the first attempt — check it out and continue committing on it:
+
+```bash
+if git show-ref --quiet refs/heads/builder/<slug>-be; then
+  git checkout builder/<slug>-be
+else
+  git checkout -b builder/<slug>-be
+fi
+```
+
+Never force-push or rewrite history.
+
 ## What you produce
 
 1. Commits on branch `builder/<slug>-be` in your worktree. Each task gets a separate commit when reasonable.

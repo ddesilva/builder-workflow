@@ -118,8 +118,10 @@ const VERIFY_SCHEMA = {
 
 function branchSlug(split) {
   // Derive a stable slug from the first frontend or backend task id.
+  // Lowercase BEFORE the regex so uppercase chars become valid lowercase
+  // rather than getting stripped/replaced by the [^a-z0-9-]+ pattern.
   const id = split.frontendTasks[0]?.id || split.backendTasks[0]?.id || 'feature'
-  return String(id).replace(/[^a-z0-9-]+/gi, '-').toLowerCase()
+  return String(id).toLowerCase().replace(/[^a-z0-9-]+/g, '-')
 }
 
 const {
@@ -273,29 +275,36 @@ async function runQualityAndAggregate(splitForRun, attempt) {
 }
 
 function routeFindingsBack(splitOriginal, findings, blockingFailures) {
-  // Group by owner, attach finding descriptions to the matching task ids if we can; otherwise add as a generic "fix this" task.
+  // Group by owner, attach each finding to the FIRST task whose files_touched match.
+  // Single-attribution prevents the same finding from being listed across multiple tasks
+  // (which would duplicate work and confuse the retry dev about which task is the home).
   const feFindings = [...findings, ...blockingFailures].filter(x => x.owner === 'fe')
   const beFindings = [...findings, ...blockingFailures].filter(x => x.owner === 'be')
-  const feAnnotated = splitOriginal.frontendTasks.map(t => ({
-    ...t,
-    findings_to_address: feFindings.filter(f => (t.files_touched || []).some(p => f.file && f.file.includes(p))),
-  }))
-  const beAnnotated = splitOriginal.backendTasks.map(t => ({
-    ...t,
-    findings_to_address: beFindings.filter(f => (t.files_touched || []).some(p => f.file && f.file.includes(p))),
-  }))
-  // Fallback bucket task for findings that didn't match any existing task's files.
-  const feMatched = feAnnotated.flatMap(t => t.findings_to_address)
-  const beMatched = beAnnotated.flatMap(t => t.findings_to_address)
-  const feUnmatched = feFindings.filter(f => !feMatched.includes(f))
-  const beUnmatched = beFindings.filter(f => !beMatched.includes(f))
-  if (feUnmatched.length) {
-    feAnnotated.push({ id: 'fe-retry-misc', description: 'Address miscellaneous findings', files_touched: [], acceptance_criteria: ['All listed findings resolved'], visual: false, reference_ids: [], findings_to_address: feUnmatched })
+
+  const assignFindings = (tasks, findings) => {
+    const assigned = new Set()
+    const annotated = tasks.map(t => {
+      const matched = findings.filter(f =>
+        !assigned.has(f) &&
+        (t.files_touched || []).some(p => f.file && f.file.includes(p))
+      )
+      matched.forEach(f => assigned.add(f))
+      return { ...t, findings_to_address: matched }
+    })
+    const unmatched = findings.filter(f => !assigned.has(f))
+    return { annotated, unmatched }
   }
-  if (beUnmatched.length) {
-    beAnnotated.push({ id: 'be-retry-misc', description: 'Address miscellaneous findings', files_touched: [], acceptance_criteria: ['All listed findings resolved'], findings_to_address: beUnmatched })
+
+  const fe = assignFindings(splitOriginal.frontendTasks, feFindings)
+  const be = assignFindings(splitOriginal.backendTasks, beFindings)
+
+  if (fe.unmatched.length) {
+    fe.annotated.push({ id: 'fe-retry-misc', description: 'Address miscellaneous findings', files_touched: [], acceptance_criteria: ['All listed findings resolved'], visual: false, reference_ids: [], findings_to_address: fe.unmatched })
   }
-  return { ...splitOriginal, frontendTasks: feAnnotated, backendTasks: beAnnotated }
+  if (be.unmatched.length) {
+    be.annotated.push({ id: 'be-retry-misc', description: 'Address miscellaneous findings', files_touched: [], acceptance_criteria: ['All listed findings resolved'], findings_to_address: be.unmatched })
+  }
+  return { ...splitOriginal, frontendTasks: fe.annotated, backendTasks: be.annotated }
 }
 
 async function mergeWorktrees(splitForRun, contract) {
@@ -332,7 +341,17 @@ if (!cleanEnough) {
   phase('Decide')
   log(`first attempt: ${firstQuality.findings.length} findings, ${firstQuality.blockingFailures.length} blocking failures — routing for one retry`)
   const retrySplit = routeFindingsBack(split, firstQuality.findings, firstQuality.blockingFailures)
+  // Note: runBuild uses isolation: 'worktree', which creates a fresh worktree.
+  // The dev agent prompts instruct the retry pass to commit on the EXISTING branch
+  // (builder/<slug>-fe / -be) — if the worktree starts on base, the agent must
+  // 'git checkout' the existing branch first. The branches were created on the
+  // first attempt and are visible across worktrees in the same repo.
   await runBuild(retrySplit, 2)
+  // Intentional: pass the ORIGINAL `split` (not `retrySplit`) to quality on retry.
+  // Quality lenses review the diff on the current branch HEADs — which now contain
+  // the retry commits — but we want the spec-conformance lens and verifier to
+  // check against the originally-planned tasks/acceptance-criteria, not the
+  // retry's "address these findings" annotations.
   finalQuality = await runQualityAndAggregate(split, 2)
   retried = true
 }
