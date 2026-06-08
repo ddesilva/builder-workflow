@@ -257,4 +257,66 @@ const qualityResults = qualityRaw.filter(Boolean)
 
 log(`quality: ${qualityResults.length} lens results returned (${qualityRaw.length - qualityResults.length} dropped)`)
 
-return { status: 'quality-only', split, feResult, beResult, qualityResults }
+phase('Aggregate')
+
+const allFindings = []
+const allFailures = []
+const allEvidence = []
+for (const r of qualityResults) {
+  if (Array.isArray(r.findings)) allFindings.push(...r.findings)
+  if (Array.isArray(r.failures)) allFailures.push(...r.failures)
+  if (Array.isArray(r.evidence)) allEvidence.push(...r.evidence)
+}
+
+const dedupKey = (f) => `${f.file}:${f.line}:${f.description}`
+const dedupedFindings = Array.from(
+  new Map(allFindings.map(f => [dedupKey(f), f])).values()
+)
+
+let survivingFindings = dedupedFindings
+
+if (thorough) {
+  const highSev = dedupedFindings.filter(f => f.severity === 'high')
+  if (highSev.length) {
+    log(`adversarial-verify: refuting ${highSev.length} high-severity findings (3 skeptics each)`)
+    const verdicts = await parallel(
+      highSev.flatMap(f => [0, 1, 2].map(seat => () => agent(
+        `You are an adversarial skeptic (seat ${seat}). The following finding is claimed: ${JSON.stringify(f)}. ` +
+        `Try to REFUTE it. Read the actual code at ${repoRoot}. Default to refuted=true if uncertain. ` +
+        `Return JSON: { refuted: boolean, reason: string }`,
+        { schema: { type: 'object', required: ['refuted', 'reason'], properties: { refuted: { type: 'boolean' }, reason: { type: 'string' } } }, phase: 'Aggregate', label: `skeptic:${f.file}:${seat}` }
+      )))
+    )
+    // 3 verdicts per finding, in order
+    const survived = []
+    for (let i = 0; i < highSev.length; i++) {
+      const seats = verdicts.slice(i * 3, i * 3 + 3).filter(Boolean)
+      const refutedCount = seats.filter(v => v.refuted).length
+      if (refutedCount >= 2) {
+        log(`dropped finding (${refutedCount}/3 refuted): ${dedupKey(highSev[i])}`)
+      } else {
+        survived.push(highSev[i])
+      }
+    }
+    survivingFindings = [
+      ...dedupedFindings.filter(f => f.severity !== 'high'),
+      ...survived,
+    ]
+  }
+}
+
+// Failures that block merge (MISSING_REFERENCE, functional failures) are always kept.
+const blockingFailures = allFailures.filter(f => f.kind !== 'visual_check_skipped')
+const informationalFailures = allFailures.filter(f => f.kind === 'visual_check_skipped')
+
+log(`aggregate: ${survivingFindings.length} findings, ${blockingFailures.length} blocking failures, ${informationalFailures.length} info-only`)
+
+return {
+  status: 'aggregate-only',
+  split, feResult, beResult,
+  qualityResults,
+  survivingFindings,
+  blockingFailures,
+  informationalFailures,
+  allEvidence,
+}
