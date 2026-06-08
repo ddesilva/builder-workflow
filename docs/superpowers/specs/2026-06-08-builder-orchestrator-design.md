@@ -1,0 +1,273 @@
+# Builder Orchestrator — Design
+
+A conversational orchestrator agent that helps the user build websites and apps by dispatching specialized subagents through a deterministic Workflow. Lives at user level (`~/.claude/`) so it works in any project.
+
+## Goals
+
+The orchestrator must help the user:
+
+1. Minimize bugs in produced code.
+2. Verify the rendered design matches what the user asked for (visual fidelity vs. references).
+3. Confirm functions behave per requirements (acceptance criteria pass).
+4. Surface security issues before merge.
+5. Catch logical errors before they reach the user.
+
+Out of scope for v1: deployment / CI integration, cross-project memory, custom UI, concurrent multi-feature builds, automatic stack recommendation engine.
+
+## Architecture
+
+```
+You ──chat──▶ Orchestrator agent ──┬──▶ brainstorming skill (dialog with you)
+                                   ├──▶ writing-plans skill (dialog with you)
+                                   ├──▶ reference capture (.claude/builder/references/)
+                                   └──▶ Build Workflow ──┬──▶ planner
+                                                         ├──▶ frontend-dev   (worktree, parallel)
+                                                         ├──▶ backend-dev    (worktree, parallel)
+                                                         ├──▶ reviewer       (multi-lens)
+                                                         └──▶ verifier       (multi-lens)
+```
+
+**Seam:** the orchestrator owns everything that needs multi-turn dialog with the user (mode detection, brainstorming, writing-plans, reference capture). The Workflow owns everything that benefits from determinism, parallelism, and structured outputs (planner → FE/BE → review → verify → optional retry → merge).
+
+**Artifact layout:**
+
+- `~/.claude/agents/builder-orchestrator.md` — the one the user chats with.
+- `~/.claude/agents/builder-planner.md`
+- `~/.claude/agents/builder-frontend-dev.md`
+- `~/.claude/agents/builder-backend-dev.md`
+- `~/.claude/agents/builder-reviewer.md`
+- `~/.claude/agents/builder-verifier.md`
+- `~/.claude/workflows/builder.js` — the deterministic fan-out script.
+
+All six agent files prefixed `builder-` so they're discoverable and don't collide with the existing `developer-agent` (sentinel) family.
+
+## Subagent contracts
+
+### `builder-orchestrator` (conversational)
+
+- **Owns:** mode detection (greenfield vs. feature, via `git rev-parse`), brainstorming dialog, plan writing, reference capture, Workflow invocation, final report.
+- **Tools:** Skill, Workflow, Read, Write, Edit, Bash, TaskCreate, TaskUpdate, TaskList.
+- **Mode detection:** if cwd is inside a git repo with prior commits → feature-mode. Else → greenfield (runs `git init` + initial commit so worktrees have a base).
+- **Reference capture:** when the user provides a Figma URL, attached image, code sample, or prose description like "make it look like X", the orchestrator writes to `<project>/.claude/builder/references/<feature-slug>/`:
+  - `index.json` with `{ feature, route, type, purpose, notes, files[] }`
+  - the asset files themselves (images saved verbatim, URLs recorded, code samples saved as `.txt` or appropriate extension)
+  - tracked in git so the verifier reads exactly what the user handed in.
+- **Flags accepted:**
+  - `--thorough` — enables the spec-conformance reviewer lens and adversarial verify on high-severity findings.
+
+### `builder-planner` (one-shot, structured output)
+
+- **Inputs:** spec path, plan path, repo snapshot summary.
+- **Output schema:**
+  ```
+  {
+    frontendTasks: [{id, description, files_touched, acceptance_criteria[]}],
+    backendTasks:  [{id, description, files_touched, acceptance_criteria[]}],
+    contract: {
+      endpoints: [{method, path, request_schema, response_schema}],
+      database_schema: [{table, columns, rls?}],
+      shared_types: [{name, definition}]
+    }
+  }
+  ```
+- **Contract is the tie-breaker** between FE and BE when their work overlaps.
+- **Skills invoked:** none — the planner is a one-shot structured-output agent that reads the already-written spec and plan. `writing-plans` runs in the orchestrator (interactive), not here.
+- **Edge cases:**
+  - Plan with only FE work → `backendTasks` is `[]`; BE worktree is not spawned.
+  - Plan with only BE work → mirror.
+  - No acceptance criteria in spec → planner emits a warning into the output; orchestrator surfaces it to the user before kicking the Workflow (soft warning, not a hard block).
+
+### `builder-frontend-dev` (runs in worktree, parallel with BE)
+
+- **Inputs:** `frontendTasks[]`, `contract`, repo path.
+- **Skills invoked:**
+  - `superpowers:test-driven-development` (tests before implementation).
+  - `frontend-design` (for web projects).
+  - `expo-cross-platform-styling` (when project is Expo/RN).
+  - `superpowers:verification-before-completion` (before declaring done).
+- **Output:** commits in its worktree on branch `builder/<feature>-fe`, plus a written changes summary.
+
+### `builder-backend-dev` (runs in worktree, parallel with FE)
+
+- **Inputs:** `backendTasks[]`, `contract`, repo path.
+- **Skills invoked:**
+  - `superpowers:test-driven-development`.
+  - `supabase` and `supabase:supabase-postgres-best-practices` when the project uses Supabase.
+- **Output:** commits in its worktree on branch `builder/<feature>-be`, plus a written changes summary.
+
+### `builder-reviewer` (multi-lens, after build)
+
+- **Inputs:** diffs from both worktrees, contract, plan.
+- **Default lenses (each spawned as a separate agent call by the Workflow):**
+  - **correctness/logic** — invokes the `code-review` skill at high effort. Catches bugs, off-by-ones, dead branches.
+  - **security** — invokes the `security-review` skill. Catches injection, auth gaps, secret exposure, RLS gaps for Supabase projects.
+- **Additional lens with `--thorough`:**
+  - **spec-conformance** — reads plan side-by-side with diff; flags work packages the diff doesn't implement, and code that wasn't in the plan.
+- **Output schema (per lens):**
+  ```
+  {
+    findings: [{
+      severity: 'high'|'medium'|'low',
+      file: string,
+      line: number,
+      description: string,
+      suggested_fix: string,
+      owner: 'fe'|'be'
+    }],
+    contract_violations: [...]
+  }
+  ```
+- **`owner` field** is how the retry phase knows which dev subagent to route the finding back to.
+
+### `builder-verifier` (multi-lens, after review)
+
+- **Inputs:** repo path (post-merge or staged), feature description, reference manifest from `.claude/builder/references/`, acceptance criteria from the planner output.
+- **Default lenses (each spawned as a separate agent call by the Workflow):**
+  - **visual fidelity** — invokes `run` to launch the dev server, drives Playwright to each affected route, screenshots at the viewport sizes implied by the references, then LLM-judges "does this match the intent of the reference?" Not pixel-perfect (false-positives on every dev iteration).
+  - **functional** — runs through the acceptance criteria as user flows in Playwright. Pass/fail per criterion.
+- **Output schema:**
+  ```
+  {
+    passed: bool,
+    evidence: [{route, screenshot_path, reference_path?, verdict, notes}],
+    failures: [{route, criterion?, expected, actual, owner}]
+  }
+  ```
+- **Reference manifest missing** → visual lens skipped with a logged note ("no references captured — visual fidelity not checked"). Functional lens still runs if acceptance criteria exist.
+- **Dev server port collision** → verifier picks a free port and threads it through; never kills external processes.
+- **Per the user's global rule:** UI work without screenshot evidence is never reported as complete.
+
+## Control flow
+
+### Orchestrator phase (with user)
+
+1. Detect mode (`git rev-parse` → feature vs. greenfield).
+2. If greenfield: ask once for stack ("Next.js? Expo? something else?") and remember for the run. Then `git init` + initial commit.
+3. Invoke `superpowers:brainstorming` — multi-turn dialog producing a spec doc with explicit acceptance criteria.
+4. Capture any references the user provided during brainstorming into `.claude/builder/references/<feature-slug>/`.
+5. Invoke `superpowers:writing-plans` — produces the plan doc.
+6. If no acceptance criteria in spec → warn user, offer to add some, otherwise proceed (visual+functional lenses will be partial).
+7. Invoke Workflow with `{ planPath, specPath, mode, repoRoot, thorough: bool }`.
+
+### Workflow phase (deterministic)
+
+```
+phase: Plan-split
+  planner(spec, plan, repo) → {frontendTasks, backendTasks, contract}
+
+phase: Build (parallel worktrees)
+  parallel:
+    frontend-dev(frontendTasks, contract) → fe-commits
+    backend-dev(backendTasks, contract)   → be-commits
+
+phase: Quality gates (parallel lenses)
+  parallel:
+    reviewer(lens=correctness, diff)  → findings
+    reviewer(lens=security,    diff)  → findings
+    if (thorough) reviewer(lens=spec, diff, plan) → findings
+    verifier(lens=visual,      repo, refs)        → evidence
+    verifier(lens=functional,  repo, criteria)    → evidence
+
+phase: Aggregate
+  dedupe findings (by file+line+description)
+  if (thorough && high-severity findings exist):
+    adversarialVerify(finding) for each high-severity:
+      3 skeptic agents, each prompted to refute
+      ≥2 refute → drop the finding
+
+phase: Decide
+  if surviving findings = ∅:
+    merge worktrees (BE first, then FE)
+    return success report
+  else if first attempt:
+    route findings by owner (fe|be) → dev subagents → re-build
+    re-run Quality gates + Aggregate
+  else (second attempt failed):
+    pause; surface findings + diffs + suggested next moves
+    (incl. "want me to run /code-review ultra for one more pass?")
+
+phase: Finishing
+  return: {merged, branches[], evidence[], remaining_findings[]}
+```
+
+### Merge mechanics
+
+- BE merges first (it owns the contract source-of-truth: schema, migrations, route handlers).
+- FE merges second into a tree that already has the API it imports.
+- Conflict orchestrator can resolve from the contract → resolves automatically.
+- Conflict it can't → pauses and surfaces (no destructive auto-resolution).
+- Worktrees that made commits are kept on `builder/<feature>-{fe,be}` branches even on failure for user inspection. Empty worktrees auto-removed.
+
+### Iteration
+
+- One retry on review/verify failure (per user choice).
+- Retry routes structured findings to the dev subagent named in `owner`.
+- If still failing after retry, orchestrator pauses and surfaces — never silent-merges with known issues.
+
+## Reference capture format
+
+`<project>/.claude/builder/references/<feature-slug>/index.json`:
+
+```json
+{
+  "feature": "checkout-page",
+  "captured_at": "2026-06-08T...",
+  "references": [
+    {
+      "type": "figma",
+      "url": "https://figma.com/...",
+      "purpose": "Primary checkout flow visual reference",
+      "applies_to_routes": ["/checkout", "/checkout/confirm"]
+    },
+    {
+      "type": "image",
+      "file": "hero-mockup.png",
+      "purpose": "Hero section reference",
+      "applies_to_routes": ["/"]
+    },
+    {
+      "type": "code",
+      "file": "button-style-sample.tsx",
+      "purpose": "Use this button styling pattern",
+      "applies_to_routes": ["*"]
+    },
+    {
+      "type": "prose",
+      "text": "Make it feel calm — generous whitespace, no harsh borders.",
+      "applies_to_routes": ["*"]
+    }
+  ]
+}
+```
+
+The verifier reads `index.json` and pulls referenced files when comparing screenshots.
+
+## How requirements map to gates
+
+| Requirement | Caught by |
+|---|---|
+| Minimize bugs | TDD in dev phase + reviewer/correctness lens + adversarial verify (`--thorough`) |
+| Design matches request | Verifier/visual lens vs. `.claude/builder/references/` |
+| Functions per requirements | Verifier/functional lens (acceptance criteria) + reviewer/spec-conformance lens (`--thorough`) |
+| Secure | Reviewer/security lens (`security-review` skill) |
+| No logical errors | Reviewer/correctness at high effort + adversarial verify (`--thorough`) |
+
+## Testing the orchestrator itself
+
+1. **Greenfield smoke**: empty dir → "build a Pomodoro timer with stats" → all phases fire, merge succeeds, verifier captures a real screenshot.
+2. **Feature smoke**: in an existing project (e.g. `finance-app`), add a trivial new screen → FE-only path skips BE worktree.
+3. **Induced-fail smoke**: plant a known bug → reviewer catches it, retry fires, second pass clears it.
+4. **Adversarial-verify smoke** (`--thorough`): plant a plausible-but-fake finding → skeptics refute, finding dropped.
+5. **Missing-references smoke**: run with no captured references → visual lens skips with logged note, functional lens still runs.
+6. **Acceptance-criteria-missing smoke**: spec with no criteria → orchestrator warns, proceeds, functional lens skipped.
+7. **Merge conflict smoke**: induce a conflict that contract can't resolve → orchestrator pauses, surfaces, does not destructive-merge.
+
+## Non-goals
+
+- **No deployment / CI.** Orchestrator stops at merged worktrees on local main.
+- **No cross-project memory of patterns.** Each run is independent. Possible v2.
+- **No custom UI.** The orchestrator is a Claude Code chat session.
+- **No multi-feature concurrency.** One feature build at a time per repo.
+- **No automatic stack picker for greenfield.** Orchestrator asks once and remembers for the run.
+- **No pixel-perfect visual diffing.** LLM-judged "matches intent" only — pixel-perfect false-positives on every dev iteration.
+- **No silent overrides on conflicts or known findings.** Orchestrator always surfaces before merging known-bad code.
