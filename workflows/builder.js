@@ -57,6 +57,12 @@ const PLAN_SPLIT_SCHEMA = {
   },
 }
 
+function branchSlug(split) {
+  // Derive a stable slug from the first frontend or backend task id.
+  const id = split.frontendTasks[0]?.id || split.backendTasks[0]?.id || 'feature'
+  return String(id).replace(/[^a-z0-9-]+/gi, '-').toLowerCase()
+}
+
 const {
   planPath,
   specPath,
@@ -96,4 +102,38 @@ if (!split) throw new Error('builder workflow: planner returned null (skipped or
 log(`plan-split: ${split.frontendTasks.length} FE tasks, ${split.backendTasks.length} BE tasks`)
 if (split.warnings?.length) split.warnings.forEach(w => log(`planner warning: ${w}`))
 
-return { status: 'plan-split-only', split }  // remainder in later tasks
+phase('Build')
+
+const buildTasks = []
+if (split.frontendTasks.length > 0) {
+  buildTasks.push(() => agent(
+    `You are the builder-frontend-dev. Implement these tasks in the current worktree: ${JSON.stringify(split.frontendTasks)}. ` +
+    `Contract: ${JSON.stringify(split.contract)}. References manifest at ${referencesPath}. ` +
+    `For each task with visual=true, read the listed reference_ids from the manifest BEFORE implementing — implement against the references, not from imagination. ` +
+    `Use superpowers:test-driven-development (tests before code). Use frontend-design for web; expo-cross-platform-styling for Expo/RN. ` +
+    `Commit your work on branch builder/${branchSlug(split)}-fe. Return a JSON summary { tasks_done: [{id, files_changed[], references_used[]}], commit_sha }.`,
+    { agentType: 'builder-frontend-dev', phase: 'Build', isolation: 'worktree', label: 'fe-dev' }
+  ))
+}
+if (split.backendTasks.length > 0) {
+  buildTasks.push(() => agent(
+    `You are the builder-backend-dev. Implement these tasks in the current worktree: ${JSON.stringify(split.backendTasks)}. ` +
+    `Contract: ${JSON.stringify(split.contract)}. ` +
+    `Use superpowers:test-driven-development. Use the supabase and supabase:supabase-postgres-best-practices skills when the repo uses Supabase. ` +
+    `Commit your work on branch builder/${branchSlug(split)}-be. Return a JSON summary { tasks_done: [{id, files_changed[]}], commit_sha }.`,
+    { agentType: 'builder-backend-dev', phase: 'Build', isolation: 'worktree', label: 'be-dev' }
+  ))
+}
+
+const buildResults = await parallel(buildTasks)
+const [feResult, beResult] = (() => {
+  let i = 0
+  return [
+    split.frontendTasks.length > 0 ? buildResults[i++] : null,
+    split.backendTasks.length  > 0 ? buildResults[i++] : null,
+  ]
+})()
+
+log(`build: fe=${feResult ? 'done' : 'skipped'} be=${beResult ? 'done' : 'skipped'}`)
+
+return { status: 'build-only', split, feResult, beResult }
