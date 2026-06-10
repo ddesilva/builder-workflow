@@ -2,3 +2,4 @@
 node_modules/
 *.log
 .claude/builder/references/  # per-project user data; never tracked here
+.idea/

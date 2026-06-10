@@ -1,0 +1,14 @@
+{
+  "name": "builder-marketplace",
+  "owner": {
+    "name": "Dilshan de Silva",
+    "email": "dilshandesilva80@gmail.com"
+  },
+  "plugins": [
+    {
+      "name": "builder",
+      "source": ".",
+      "description": "Multi-agent build/review/verify workflow with parallel FE/BE worktrees."
+    }
+  ]
+}

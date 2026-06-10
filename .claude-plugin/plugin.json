@@ -1,0 +1,11 @@
+{
+  "name": "builder",
+  "version": "0.1.0",
+  "description": "Multi-agent workflow that plans, builds, reviews, and verifies features in parallel FE/BE worktrees. Provides /builder and the builder-orchestrator agent.",
+  "author": {
+    "name": "Dilshan de Silva",
+    "email": "dilshandesilva80@gmail.com"
+  },
+  "license": "MIT",
+  "keywords": ["builder", "workflow", "multi-agent", "tdd", "code-review", "frontend", "backend"]
+}

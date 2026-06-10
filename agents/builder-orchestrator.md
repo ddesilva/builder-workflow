@@ -168,7 +168,7 @@ Use `AskUserQuestion` with options: "Confirm — fan out", "Redirect (you tell m
 
 ```javascript
 Workflow({
-  name: 'builder',
+  scriptPath: '${CLAUDE_PLUGIN_ROOT}/workflows/builder.js',
   args: {
     planPath:       '<abs path to plan md>',
     specPath:       '<abs path to spec md>',
@@ -180,6 +180,8 @@ Workflow({
   },
 })
 ```
+
+`${CLAUDE_PLUGIN_ROOT}` is expanded at runtime to this plugin's install directory. If the variable does not resolve (e.g., the workflow is being run outside a plugin install), fall back to `find ~/.claude -path '*builder*/workflows/builder.js'` and pass the discovered absolute path.
 
 When the workflow returns, summarize concisely:
 
