@@ -26,7 +26,7 @@ For every build, you get:
 In any Claude Code session:
 
 ```
-/plugin marketplace add <github-user>/builder-orchestrator
+/plugin marketplace add ddesilva/builder-workflow
 /plugin install builder
 ```
 
